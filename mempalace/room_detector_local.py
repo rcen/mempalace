@@ -94,6 +94,8 @@ FOLDER_ROOM_MAP = {
     "infrastructure": "configuration",
     "infra": "configuration",
     "deploy": "configuration",
+    "documentanalysis": "DocumentAnalysis",
+    "document_analysis": "DocumentAnalysis",
 }
 
 
