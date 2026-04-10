@@ -28,7 +28,8 @@ from .palace import (
 )
 
 READABLE_EXTENSIONS = {
-    ".txt",
+    ".cpp",
+    ".h",
     ".md",
     ".py",
     ".js",
@@ -280,6 +281,10 @@ def load_config(project_dir: str) -> dict:
         legacy_path = resolved_project_dir / "mempal.yaml"
         if legacy_path.exists():
             config_path = legacy_path
+        #else:
+            # print(f"ERROR: No mempalace.yaml found in {project_dir}")
+            # print(f"Run: mempalace init {project_dir}")
+            # sys.exit(1)
         else:
             wing_name = resolved_project_dir.name
             print(
