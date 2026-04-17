@@ -1,9 +1,15 @@
 import sqlite3
+from unittest.mock import MagicMock, patch
 
 import chromadb
 import pytest
 
-from mempalace.backends.chroma import ChromaBackend, ChromaCollection, _fix_blob_seq_ids
+from mempalace.backends.chroma import (
+    ChromaBackend,
+    ChromaCollection,
+    _fix_blob_seq_ids,
+    get_hnsw_collection_metadata,
+)
 
 
 class _FakeCollection:
@@ -94,6 +100,59 @@ def test_chroma_backend_creates_collection_with_cosine_distance(tmp_path):
     client = chromadb.PersistentClient(path=str(palace_path))
     col = client.get_collection("mempalace_drawers")
     assert col.metadata.get("hnsw:space") == "cosine"
+
+
+def test_chroma_backend_warns_once_for_legacy_hnsw_metadata(tmp_path, caplog):
+    palace_path = tmp_path / "palace"
+    palace_path.mkdir()
+
+    fake_collection = MagicMock()
+    fake_collection.metadata = {"hnsw:space": "cosine"}
+    fake_client = MagicMock()
+    fake_client.get_collection.return_value = fake_collection
+
+    with patch("mempalace.backends.chroma.chromadb.PersistentClient", return_value=fake_client):
+        backend = ChromaBackend()
+        with caplog.at_level("WARNING"):
+            backend.get_collection(
+                str(palace_path),
+                collection_name="mempalace_drawers",
+                create=False,
+            )
+            backend.get_collection(
+                str(palace_path),
+                collection_name="mempalace_drawers",
+                create=False,
+            )
+
+    warnings = [
+        r.message for r in caplog.records if "Detected legacy HNSW metadata" in r.message
+    ]
+    assert len(warnings) == 1
+
+
+def test_chroma_backend_no_warning_for_current_hnsw_metadata(tmp_path, caplog):
+    palace_path = tmp_path / "palace"
+    palace_path.mkdir()
+
+    fake_collection = MagicMock()
+    fake_collection.metadata = get_hnsw_collection_metadata()
+    fake_client = MagicMock()
+    fake_client.get_collection.return_value = fake_collection
+
+    with patch("mempalace.backends.chroma.chromadb.PersistentClient", return_value=fake_client):
+        backend = ChromaBackend()
+        with caplog.at_level("WARNING"):
+            backend.get_collection(
+                str(palace_path),
+                collection_name="mempalace_drawers",
+                create=False,
+            )
+
+    warnings = [
+        r.message for r in caplog.records if "Detected legacy HNSW metadata" in r.message
+    ]
+    assert warnings == []
 
 
 def test_fix_blob_seq_ids_converts_blobs_to_integers(tmp_path):
