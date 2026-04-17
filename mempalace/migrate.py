@@ -24,6 +24,8 @@ import sqlite3
 from collections import defaultdict
 from datetime import datetime
 
+from .backends.chroma import get_hnsw_collection_metadata
+
 
 def extract_drawers_from_sqlite(db_path: str) -> list:
     """Read all drawers directly from ChromaDB's SQLite, bypassing the API.
@@ -136,7 +138,7 @@ def confirm_destructive_action(
 
 def migrate(palace_path: str, dry_run: bool = False, confirm: bool = False):
     """Migrate a palace to the currently installed ChromaDB version."""
-    from .backends.chroma import ChromaBackend
+    import chromadb
 
     palace_path = os.path.abspath(os.path.expanduser(palace_path))
     db_path = os.path.join(palace_path, "chroma.sqlite3")
@@ -154,19 +156,19 @@ def migrate(palace_path: str, dry_run: bool = False, confirm: bool = False):
 
     # Detect version
     source_version = detect_chromadb_version(db_path)
-    target_version = ChromaBackend.backend_version()
     print(f"  Source:    ChromaDB {source_version}")
-    print(f"  Target:    ChromaDB {target_version}")
+    print(f"  Target:    ChromaDB {chromadb.__version__}")
 
     # Try reading with current chromadb first
     try:
-        col = ChromaBackend().get_collection(palace_path, "mempalace_drawers")
+        client = chromadb.PersistentClient(path=palace_path)
+        col = client.get_collection("mempalace_drawers")
         count = col.count()
-        print(f"\n  Palace is already readable by chromadb {target_version}.")
+        print(f"\n  Palace is already readable by chromadb {chromadb.__version__}.")
         print(f"  {count} drawers found. No migration needed.")
         return True
     except Exception:
-        print(f"\n  Palace is NOT readable by chromadb {target_version}.")
+        print(f"\n  Palace is NOT readable by chromadb {chromadb.__version__}.")
         print("  Extracting from SQLite directly...")
 
     # Extract all drawers via raw SQL
@@ -210,8 +212,10 @@ def migrate(palace_path: str, dry_run: bool = False, confirm: bool = False):
 
     temp_palace = tempfile.mkdtemp(prefix="mempalace_migrate_")
     print(f"  Creating fresh palace in {temp_palace}...")
-    fresh_backend = ChromaBackend()
-    col = fresh_backend.get_or_create_collection(temp_palace, "mempalace_drawers")
+    client = chromadb.PersistentClient(path=temp_palace)
+    col = client.get_or_create_collection(
+        "mempalace_drawers", metadata=get_hnsw_collection_metadata()
+    )
 
     # Re-import in batches
     batch_size = 500
@@ -229,7 +233,7 @@ def migrate(palace_path: str, dry_run: bool = False, confirm: bool = False):
     # Verify before swapping
     final_count = col.count()
     del col
-    del fresh_backend
+    del client
 
     # Swap: remove old palace, move new one into place
     print("  Swapping old palace for migrated version...")

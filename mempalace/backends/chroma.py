@@ -130,6 +130,54 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 3600.0) -> li
     return moved
 
 
+DEFAULT_HNSW_COLLECTION_METADATA = {
+    "hnsw:space": "cosine",
+    # Batch and sync settings to avoid capacity issues.
+    # Keep these smaller than the HNSW internal capacity.
+    "hnsw:batch_size": 500,
+    "hnsw:sync_threshold": 500,
+}
+
+
+def get_hnsw_collection_metadata() -> dict:
+    """Return standard HNSW metadata for all MemPalace collections."""
+    return dict(DEFAULT_HNSW_COLLECTION_METADATA)
+
+
+def warn_if_legacy_hnsw_metadata(
+    *,
+    logger_instance,
+    palace_path: str,
+    collection_name: str,
+    collection,
+    warned_collections: set,
+):
+    """Warn once when a collection's HNSW metadata does not match current defaults."""
+    metadata = getattr(collection, "metadata", None) or {}
+    expected = get_hnsw_collection_metadata()
+    mismatches = {
+        key: {"expected": value, "actual": metadata.get(key)}
+        for key, value in expected.items()
+        if metadata.get(key) != value
+    }
+    if not mismatches:
+        return
+
+    cache_key = (os.path.normpath(palace_path), collection_name)
+    if cache_key in warned_collections:
+        return
+
+    warned_collections.add(cache_key)
+    logger_instance.warning(
+        "Detected legacy HNSW metadata for collection '%s' at '%s': %s. "
+        "This can trigger index saturation errors (for example: 'Index with capacity 100 ...'). "
+        "Run 'mempalace repair' to rebuild with current settings.",
+        collection_name,
+        palace_path,
+        mismatches,
+    )
+
+
 def _fix_blob_seq_ids(palace_path: str) -> None:
     """Fix ChromaDB 0.6.x -> 1.5.x migration bug: BLOB seq_ids -> INTEGER.
 
@@ -196,11 +244,6 @@ class ChromaCollection(BaseCollection):
 
     def upsert(self, *, documents, ids, metadatas=None, embeddings=None):
         kwargs: dict[str, Any] = {"documents": documents, "ids": ids}
-        if metadatas is not None:
-            kwargs["metadatas"] = metadatas
-        if embeddings is not None:
-            kwargs["embeddings"] = embeddings
-        self._collection.upsert(**kwargs)
 
     def update(
         self,
@@ -404,6 +447,7 @@ class ChromaBackend(BaseBackend):
         # palace_path -> (inode, mtime) of chroma.sqlite3 at cache time.
         self._freshness: dict[str, tuple[int, float]] = {}
         self._closed = False
+        self._warned_legacy_collections = set()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -528,16 +572,21 @@ class ChromaBackend(BaseBackend):
                 pass
 
         client = self._client(palace_path)
-        hnsw_space = "cosine"
-        if options and isinstance(options, dict):
-            hnsw_space = options.get("hnsw_space", hnsw_space)
+        hnsw_metadata = get_hnsw_collection_metadata()
+        if options and isinstance(options, dict) and options.get("hnsw_space"):
+            hnsw_metadata["hnsw:space"] = options["hnsw_space"]
 
         if create:
-            collection = client.get_or_create_collection(
-                collection_name, metadata={"hnsw:space": hnsw_space}
-            )
+            collection = client.get_or_create_collection(collection_name, metadata=hnsw_metadata)
         else:
             collection = client.get_collection(collection_name)
+        warn_if_legacy_hnsw_metadata(
+            logger_instance=logger,
+            palace_path=palace_path,
+            collection_name=collection_name,
+            collection=collection,
+            warned_collections=self._warned_legacy_collections,
+        )
         return ChromaCollection(collection)
 
     def close_palace(self, palace) -> None:
@@ -578,8 +627,17 @@ class ChromaBackend(BaseBackend):
         self, palace_path: str, collection_name: str, hnsw_space: str = "cosine"
     ) -> ChromaCollection:
         """Create (not get-or-create) ``collection_name`` with the given HNSW space."""
+        metadata = get_hnsw_collection_metadata()
+        metadata["hnsw:space"] = hnsw_space
         collection = self._client(palace_path).create_collection(
-            collection_name, metadata={"hnsw:space": hnsw_space}
+            collection_name, metadata=metadata
+        )
+        warn_if_legacy_hnsw_metadata(
+            logger_instance=logger,
+            palace_path=palace_path,
+            collection_name=collection_name,
+            collection=collection,
+            warned_collections=self._warned_legacy_collections,
         )
         return ChromaCollection(collection)
 

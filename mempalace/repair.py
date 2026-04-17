@@ -32,7 +32,9 @@ import os
 import shutil
 import time
 
-from .backends.chroma import ChromaBackend
+import chromadb
+
+from .backends.chroma import get_hnsw_collection_metadata
 
 
 COLLECTION_NAME = "mempalace_drawers"
@@ -90,7 +92,8 @@ def scan_palace(palace_path=None, only_wing=None):
     print(f"\n  Palace: {palace_path}")
     print("  Loading...")
 
-    col = ChromaBackend().get_collection(palace_path, COLLECTION_NAME)
+    client = chromadb.PersistentClient(path=palace_path)
+    col = client.get_collection(COLLECTION_NAME)
 
     where = {"wing": only_wing} if only_wing else None
     total = col.count()
@@ -173,7 +176,8 @@ def prune_corrupt(palace_path=None, confirm=False):
         print("  Re-run with --confirm to actually delete.")
         return
 
-    col = ChromaBackend().get_collection(palace_path, COLLECTION_NAME)
+    client = chromadb.PersistentClient(path=palace_path)
+    col = client.get_collection(COLLECTION_NAME)
     before = col.count()
     print(f"  Collection size before: {before:,}")
 
@@ -220,37 +224,147 @@ def rebuild_index(palace_path=None):
     print(f"{'=' * 55}\n")
     print(f"  Palace: {palace_path}")
 
-    backend = ChromaBackend()
+    client = chromadb.PersistentClient(path=palace_path)
     try:
-        col = backend.get_collection(palace_path, COLLECTION_NAME)
+        col = client.get_collection(COLLECTION_NAME)
         total = col.count()
+        try:
+            closets_col = client.get_collection("mempalace_closets")
+            closets_total = closets_col.count()
+        except Exception:
+            closets_col = None
+            closets_total = 0
     except Exception as e:
         print(f"  Error reading palace: {e}")
         print("  Palace may need to be re-mined from source files.")
         return
 
     print(f"  Drawers found: {total}")
+    if closets_col is not None:
+        print(f"  Closets found: {closets_total}")
 
     if total == 0:
         print("  Nothing to repair.")
         return
 
+    def _safe_upsert_batches(target_col, ids, docs, metas, embeddings, label):
+        """Upsert in adaptive chunks; split on failures (e.g. embedding OOM)."""
+        stack = [(ids, docs, metas, embeddings)]
+        while stack:
+            b_ids, b_docs, b_metas, b_embs = stack.pop()
+            kwargs = {"documents": b_docs, "ids": b_ids, "metadatas": b_metas}
+            if b_embs is not None and len(b_embs) == len(b_ids) and any(e is not None for e in b_embs):
+                kwargs["embeddings"] = b_embs
+            try:
+                target_col.upsert(**kwargs)
+            except Exception as e:
+                if len(b_ids) <= 1:
+                    raise
+                mid = len(b_ids) // 2
+                print(
+                    f"  Retrying smaller {label} chunk ({len(b_ids)} -> {mid}+{len(b_ids) - mid}) "
+                    f"after write error: {e.__class__.__name__}"
+                )
+                left = (
+                    b_ids[:mid],
+                    b_docs[:mid],
+                    b_metas[:mid],
+                    b_embs[:mid] if b_embs is not None else None,
+                )
+                right = (
+                    b_ids[mid:],
+                    b_docs[mid:],
+                    b_metas[mid:],
+                    b_embs[mid:] if b_embs is not None else None,
+                )
+                stack.append(right)
+                stack.append(left)
+
     # Extract all drawers in batches
     print("\n  Extracting drawers...")
-    batch_size = 5000
+    batch_size = 1000
     all_ids = []
     all_docs = []
     all_metas = []
+    all_embs = []
     offset = 0
+    use_embeddings = True
     while offset < total:
-        batch = col.get(limit=batch_size, offset=offset, include=["documents", "metadatas"])
+        include = ["documents", "metadatas", "embeddings"] if use_embeddings else [
+            "documents",
+            "metadatas",
+        ]
+        try:
+            batch = col.get(limit=batch_size, offset=offset, include=include)
+        except Exception as e:
+            if use_embeddings:
+                print(
+                    f"  Warning: could not read stored embeddings ({e.__class__.__name__}); "
+                    "retrying extraction without embeddings."
+                )
+                use_embeddings = False
+                all_ids.clear()
+                all_docs.clear()
+                all_metas.clear()
+                all_embs.clear()
+                offset = 0
+                continue
+            raise
         if not batch["ids"]:
             break
         all_ids.extend(batch["ids"])
         all_docs.extend(batch["documents"])
         all_metas.extend(batch["metadatas"])
+        embeddings = batch.get("embeddings") if use_embeddings else None
+        if embeddings is None:
+            all_embs.extend([None] * len(batch["ids"]))
+        else:
+            all_embs.extend(list(embeddings))
         offset += len(batch["ids"])
     print(f"  Extracted {len(all_ids)} drawers")
+
+    closet_ids = []
+    closet_docs = []
+    closet_metas = []
+    closet_embs = []
+    if closets_col is not None:
+        print("  Extracting closets...")
+        offset = 0
+        closets_use_embeddings = True
+        while offset < closets_total:
+            include = (
+                ["documents", "metadatas", "embeddings"]
+                if closets_use_embeddings
+                else ["documents", "metadatas"]
+            )
+            try:
+                batch = closets_col.get(limit=batch_size, offset=offset, include=include)
+            except Exception as e:
+                if closets_use_embeddings:
+                    print(
+                        f"  Warning: could not read closet embeddings ({e.__class__.__name__}); "
+                        "retrying extraction without embeddings."
+                    )
+                    closets_use_embeddings = False
+                    closet_ids.clear()
+                    closet_docs.clear()
+                    closet_metas.clear()
+                    closet_embs.clear()
+                    offset = 0
+                    continue
+                raise
+            if not batch["ids"]:
+                break
+            closet_ids.extend(batch["ids"])
+            closet_docs.extend(batch["documents"])
+            closet_metas.extend(batch["metadatas"])
+            embeddings = batch.get("embeddings") if closets_use_embeddings else None
+            if embeddings is None:
+                closet_embs.extend([None] * len(batch["ids"]))
+            else:
+                closet_embs.extend(list(embeddings))
+            offset += len(batch["ids"])
+        print(f"  Extracted {len(closet_ids)} closets")
 
     # Back up ONLY the SQLite database, not the bloated HNSW files
     sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
@@ -261,20 +375,49 @@ def rebuild_index(palace_path=None):
         print(f"  Backup: {backup_path}")
 
     # Rebuild with correct HNSW settings
-    print("  Rebuilding collection with hnsw:space=cosine...")
-    backend.delete_collection(palace_path, COLLECTION_NAME)
-    new_col = backend.create_collection(palace_path, COLLECTION_NAME)
+    print("  Rebuilding collections with hnsw:space=cosine...")
+    client.delete_collection(COLLECTION_NAME)
+    new_col = client.create_collection(
+        COLLECTION_NAME, metadata=get_hnsw_collection_metadata()
+    )
+    new_closets_col = None
+    if closets_col is not None:
+        client.delete_collection("mempalace_closets")
+        new_closets_col = client.create_collection(
+            "mempalace_closets", metadata=get_hnsw_collection_metadata()
+        )
 
     filed = 0
     for i in range(0, len(all_ids), batch_size):
         batch_ids = all_ids[i : i + batch_size]
         batch_docs = all_docs[i : i + batch_size]
         batch_metas = all_metas[i : i + batch_size]
-        new_col.upsert(documents=batch_docs, ids=batch_ids, metadatas=batch_metas)
+        batch_embs = all_embs[i : i + batch_size]
+        _safe_upsert_batches(new_col, batch_ids, batch_docs, batch_metas, batch_embs, "drawers")
         filed += len(batch_ids)
         print(f"  Re-filed {filed}/{len(all_ids)} drawers...")
 
+    closets_filed = 0
+    if new_closets_col is not None:
+        for i in range(0, len(closet_ids), batch_size):
+            batch_ids = closet_ids[i : i + batch_size]
+            batch_docs = closet_docs[i : i + batch_size]
+            batch_metas = closet_metas[i : i + batch_size]
+            batch_embs = closet_embs[i : i + batch_size]
+            _safe_upsert_batches(
+                new_closets_col,
+                batch_ids,
+                batch_docs,
+                batch_metas,
+                batch_embs,
+                "closets",
+            )
+            closets_filed += len(batch_ids)
+            print(f"  Re-filed {closets_filed}/{len(closet_ids)} closets...")
+
     print(f"\n  Repair complete. {filed} drawers rebuilt.")
+    if closets_col is not None:
+        print(f"  Closets rebuilt: {closets_filed}")
     print("  HNSW index is now clean with cosine distance metric.")
     print(f"\n{'=' * 55}\n")
 

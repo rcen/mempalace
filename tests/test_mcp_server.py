@@ -9,8 +9,11 @@ via monkeypatch to avoid touching real data.
 from datetime import datetime
 import json
 import sys
+from unittest.mock import MagicMock
 
 import pytest
+
+from mempalace.backends.chroma import get_hnsw_collection_metadata
 
 
 def _patch_mcp_server(monkeypatch, config, kg):
@@ -33,7 +36,9 @@ def _get_collection(palace_path, create=False):
     if create:
         return (
             client,
-            client.get_or_create_collection("mempalace_drawers", metadata={"hnsw:space": "cosine"}),
+            client.get_or_create_collection(
+                "mempalace_drawers", metadata=get_hnsw_collection_metadata()
+            ),
         )
     return client, client.get_collection("mempalace_drawers")
 
@@ -874,3 +879,51 @@ class TestCacheInvalidation:
         assert result["success"] is True
         assert "Reconnected" in result["message"]
         assert isinstance(result["drawers"], int)
+
+    def test_get_collection_warns_once_for_legacy_hnsw_metadata(
+        self, monkeypatch, config, palace_path, kg, caplog
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace import mcp_server
+
+        fake_collection = MagicMock()
+        fake_collection.metadata = {"hnsw:space": "cosine"}
+        fake_client = MagicMock()
+        fake_client.get_collection.return_value = fake_collection
+
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: fake_client)
+        monkeypatch.setattr(mcp_server, "_collection_cache", None)
+        monkeypatch.setattr(mcp_server, "_warned_legacy_hnsw_collections", set())
+
+        with caplog.at_level("WARNING"):
+            mcp_server._get_collection(create=False)
+            # Second call should use cache and not emit a duplicate warning.
+            mcp_server._get_collection(create=False)
+
+        warnings = [
+            r.message for r in caplog.records if "Detected legacy HNSW metadata" in r.message
+        ]
+        assert len(warnings) == 1
+
+    def test_get_collection_no_warning_for_current_hnsw_metadata(
+        self, monkeypatch, config, palace_path, kg, caplog
+    ):
+        _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace import mcp_server
+
+        fake_collection = MagicMock()
+        fake_collection.metadata = get_hnsw_collection_metadata()
+        fake_client = MagicMock()
+        fake_client.get_collection.return_value = fake_collection
+
+        monkeypatch.setattr(mcp_server, "_get_client", lambda: fake_client)
+        monkeypatch.setattr(mcp_server, "_collection_cache", None)
+        monkeypatch.setattr(mcp_server, "_warned_legacy_hnsw_collections", set())
+
+        with caplog.at_level("WARNING"):
+            mcp_server._get_collection(create=False)
+
+        warnings = [
+            r.message for r in caplog.records if "Detected legacy HNSW metadata" in r.message
+        ]
+        assert warnings == []
