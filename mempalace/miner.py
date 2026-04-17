@@ -578,7 +578,15 @@ def add_drawer(
             metadatas=[metadata],
         )
         return True
-    except Exception:
+    except Exception as e:
+        # Check if this is an HNSW capacity error
+        error_msg = str(e)
+        if "Index with capacity" in error_msg and "cannot add" in error_msg:
+            raise RuntimeError(
+                f"HNSW index capacity reached. The palace needs to be repaired with larger capacity.\n"
+                f"Run: mempalace repair\n"
+                f"Original error: {error_msg}"
+            ) from e
         raise
 
 
@@ -808,23 +816,30 @@ def mine(
     room_counts = defaultdict(int)
 
     for i, filepath in enumerate(files, 1):
-        drawers, room = process_file(
-            filepath=filepath,
-            project_path=project_path,
-            collection=collection,
-            wing=wing,
-            rooms=rooms,
-            agent=agent,
-            dry_run=dry_run,
-            closets_col=closets_col,
-        )
-        if drawers == 0 and not dry_run:
-            files_skipped += 1
-        else:
-            total_drawers += drawers
-            room_counts[room] += 1
-            if not dry_run:
-                print(f"  + [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers}")
+        try:
+            drawers, room = process_file(
+                filepath=filepath,
+                project_path=project_path,
+                collection=collection,
+                wing=wing,
+                rooms=rooms,
+                agent=agent,
+                dry_run=dry_run,
+                closets_col=closets_col,
+            )
+            if drawers == 0 and not dry_run:
+                files_skipped += 1
+            else:
+                total_drawers += drawers
+                room_counts[room] += 1
+                if not dry_run:
+                    print(f"  ✓ [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers}")
+        except Exception as e:
+            print(f"\n{'=' * 55}")
+            print(f"  ERROR at file {i}/{len(files)}: {filepath}")
+            print(f"  {type(e).__name__}: {e}")
+            print(f"{'=' * 55}\n")
+            sys.exit(1)
 
     print(f"\n{'=' * 55}")
     print("  Done.")

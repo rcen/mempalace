@@ -6,7 +6,8 @@ from pathlib import Path
 import chromadb
 import yaml
 
-from mempalace.miner import load_config, mine, scan_project, status
+from mempalace.backends.chroma import get_hnsw_collection_metadata
+from mempalace.miner import mine, scan_project, status
 from mempalace.palace import NORMALIZE_VERSION, file_already_mined
 
 
@@ -50,20 +51,6 @@ def test_project_mining():
         assert col.count() > 0
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-def test_load_config_uses_defaults_when_yaml_missing():
-    tmpdir = tempfile.mkdtemp()
-    try:
-        project_root = Path(tmpdir).resolve()
-        config = load_config(str(project_root))
-
-        assert isinstance(config, dict)
-        assert "wing" in config
-        assert "rooms" in config
-        assert config["wing"] == project_root.name
-    finally:
-        shutil.rmtree(tmpdir)
 
 
 def test_scan_project_respects_gitignore():
@@ -224,23 +211,6 @@ def test_scan_project_skip_dirs_still_apply_without_override():
         shutil.rmtree(tmpdir)
 
 
-def test_entity_metadata_finds_cyrillic_names(monkeypatch):
-    """Entity extraction must find non-Latin names when entity_languages includes the locale."""
-    import mempalace.palace as palace_mod
-    from mempalace.miner import _extract_entities_for_metadata
-
-    # Reset cached patterns so they reload with the monkeypatched languages
-    monkeypatch.setattr(palace_mod, "_CANDIDATE_RX_CACHE", None)
-    monkeypatch.setattr(
-        "mempalace.config.MempalaceConfig.entity_languages",
-        property(lambda self: ("en", "ru")),
-    )
-
-    content = "Михаил написал код. Михаил отправил PR. Михаил получил ревью."
-    result = _extract_entities_for_metadata(content)
-    assert "Михаил" in result, f"Cyrillic name not found in entity metadata: {result!r}"
-
-
 def test_file_already_mined_check_mtime():
     tmpdir = tempfile.mkdtemp()
     try:
@@ -248,7 +218,7 @@ def test_file_already_mined_check_mtime():
         os.makedirs(palace_path)
         client = chromadb.PersistentClient(path=palace_path)
         col = client.get_or_create_collection(
-            "mempalace_drawers", metadata={"hnsw:space": "cosine"}
+            "mempalace_drawers", metadata=get_hnsw_collection_metadata()
         )
 
         test_file = os.path.join(tmpdir, "test.txt")

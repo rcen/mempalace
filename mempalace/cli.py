@@ -35,37 +35,7 @@ from pathlib import Path
 
 from .config import MempalaceConfig
 from .version import __version__
-
-
-_MEMPALACE_PROJECT_FILES = ("mempalace.yaml", "entities.json")
-
-
-def _ensure_mempalace_files_gitignored(project_dir) -> bool:
-    """If project_dir is a git repo, ensure MemPalace's per-project files
-    are listed in .gitignore so they don't get committed by accident.
-
-    Returns True if .gitignore was updated, False otherwise. Issue #185:
-    `mempalace init` writes mempalace.yaml + entities.json into the
-    project root, where they previously had no protection against being
-    staged into git.
-    """
-    from pathlib import Path
-
-    project_path = Path(project_dir).expanduser().resolve()
-    if not (project_path / ".git").exists():
-        return False
-    gitignore = project_path / ".gitignore"
-    existing = gitignore.read_text() if gitignore.exists() else ""
-    existing_lines = {line.strip() for line in existing.splitlines()}
-    missing = [p for p in _MEMPALACE_PROJECT_FILES if p not in existing_lines]
-    if not missing:
-        return False
-    prefix = "" if not existing or existing.endswith("\n") else "\n"
-    block = prefix + "\n# MemPalace per-project files (issue #185)\n" + "\n".join(missing) + "\n"
-    with open(gitignore, "a") as f:
-        f.write(block)
-    print(f"  Added {', '.join(missing)} to {gitignore.name}")
-    return True
+from .backends.chroma import get_hnsw_collection_metadata
 
 
 def cmd_init(args):
@@ -74,25 +44,12 @@ def cmd_init(args):
     from .entity_detector import scan_for_detection, detect_entities, confirm_entities
     from .room_detector_local import detect_rooms_local
 
-    cfg = MempalaceConfig()
-
-    # Resolve entity-detection languages: --lang overrides config.
-    lang_arg = getattr(args, "lang", None)
-    if lang_arg:
-        languages = [s.strip() for s in lang_arg.split(",") if s.strip()] or ["en"]
-        cfg.set_entity_languages(languages)
-    else:
-        languages = cfg.entity_languages
-    languages_tuple = tuple(languages)
-
     # Pass 1: auto-detect people and projects from file content
     print(f"\n  Scanning for entities in: {args.dir}")
-    if languages_tuple != ("en",):
-        print(f"  Languages: {', '.join(languages_tuple)}")
     files = scan_for_detection(args.dir)
     if files:
         print(f"  Reading {len(files)} files...")
-        detected = detect_entities(files, languages=languages_tuple)
+        detected = detect_entities(files)
         total = len(detected["people"]) + len(detected["projects"]) + len(detected["uncertain"])
         if total > 0:
             confirmed = confirm_entities(detected, yes=getattr(args, "yes", False))
@@ -107,10 +64,7 @@ def cmd_init(args):
 
     # Pass 2: detect rooms from folder structure
     detect_rooms_local(project_dir=args.dir, yes=getattr(args, "yes", False))
-    cfg.init()
-
-    # Pass 3: protect git repos from accidentally committing per-project files
-    _ensure_mempalace_files_gitignored(args.dir)
+    MempalaceConfig().init()
 
 
 def cmd_mine(args):
@@ -262,8 +216,8 @@ def cmd_status(args):
 
 def cmd_repair(args):
     """Rebuild palace vector index from SQLite metadata."""
+    import chromadb
     import shutil
-    from .backends.chroma import ChromaBackend
     from .migrate import confirm_destructive_action, contains_palace_database
 
     palace_path = os.path.abspath(
@@ -283,13 +237,20 @@ def cmd_repair(args):
     print(f"{'=' * 55}\n")
     print(f"  Palace: {palace_path}")
 
-    backend = ChromaBackend()
-
     # Try to read existing drawers
     try:
-        col = backend.get_collection(palace_path, "mempalace_drawers")
-        total = col.count()
+        client = chromadb.PersistentClient(path=palace_path)
+        drawers_col = client.get_collection("mempalace_drawers")
+        total = drawers_col.count()
         print(f"  Drawers found: {total}")
+
+        try:
+            closets_col = client.get_collection("mempalace_closets")
+            closets_total = closets_col.count()
+            print(f"  Closets found: {closets_total}")
+        except Exception:
+            closets_col = None
+            closets_total = 0
     except Exception as e:
         print(f"  Error reading palace: {e}")
         print("  Cannot recover — palace may need to be re-mined from source files.")
@@ -304,20 +265,120 @@ def cmd_repair(args):
     ):
         return
 
+    def _safe_add_batches(target_col, ids, docs, metas, embeddings, label):
+        """Add in adaptive chunks; split on failures (e.g. embedding OOM)."""
+        stack = [(ids, docs, metas, embeddings)]
+        while stack:
+            b_ids, b_docs, b_metas, b_embs = stack.pop()
+            kwargs = {"documents": b_docs, "ids": b_ids, "metadatas": b_metas}
+            if b_embs is not None and len(b_embs) == len(b_ids) and any(e is not None for e in b_embs):
+                kwargs["embeddings"] = b_embs
+            try:
+                target_col.add(**kwargs)
+            except Exception as e:
+                if len(b_ids) <= 1:
+                    raise
+                mid = len(b_ids) // 2
+                print(
+                    f"  Retrying smaller {label} chunk ({len(b_ids)} -> {mid}+{len(b_ids) - mid}) "
+                    f"after write error: {e.__class__.__name__}"
+                )
+                left = (
+                    b_ids[:mid],
+                    b_docs[:mid],
+                    b_metas[:mid],
+                    b_embs[:mid] if b_embs is not None else None,
+                )
+                right = (
+                    b_ids[mid:],
+                    b_docs[mid:],
+                    b_metas[mid:],
+                    b_embs[mid:] if b_embs is not None else None,
+                )
+                stack.append(right)
+                stack.append(left)
+
     # Extract all drawers in batches
     print("\n  Extracting drawers...")
-    batch_size = 5000
+    batch_size = 1000
     all_ids = []
     all_docs = []
     all_metas = []
+    all_embs = []
     offset = 0
+    use_embeddings = True
     while offset < total:
-        batch = col.get(limit=batch_size, offset=offset, include=["documents", "metadatas"])
+        include = ["documents", "metadatas", "embeddings"] if use_embeddings else [
+            "documents",
+            "metadatas",
+        ]
+        try:
+            batch = drawers_col.get(limit=batch_size, offset=offset, include=include)
+        except Exception as e:
+            if use_embeddings:
+                print(
+                    f"  Warning: could not read stored embeddings ({e.__class__.__name__}); "
+                    "retrying extraction without embeddings."
+                )
+                use_embeddings = False
+                all_ids.clear()
+                all_docs.clear()
+                all_metas.clear()
+                all_embs.clear()
+                offset = 0
+                continue
+            raise
         all_ids.extend(batch["ids"])
         all_docs.extend(batch["documents"])
         all_metas.extend(batch["metadatas"])
+        embeddings = batch.get("embeddings") if use_embeddings else None
+        if embeddings is None:
+            all_embs.extend([None] * len(batch["ids"]))
+        else:
+            all_embs.extend(list(embeddings))
         offset += batch_size
     print(f"  Extracted {len(all_ids)} drawers")
+
+    closet_ids = []
+    closet_docs = []
+    closet_metas = []
+    closet_embs = []
+    if closets_col is not None:
+        print("  Extracting closets...")
+        offset = 0
+        closets_use_embeddings = True
+        while offset < closets_total:
+            include = (
+                ["documents", "metadatas", "embeddings"]
+                if closets_use_embeddings
+                else ["documents", "metadatas"]
+            )
+            try:
+                batch = closets_col.get(limit=batch_size, offset=offset, include=include)
+            except Exception as e:
+                if closets_use_embeddings:
+                    print(
+                        f"  Warning: could not read closet embeddings ({e.__class__.__name__}); "
+                        "retrying extraction without embeddings."
+                    )
+                    closets_use_embeddings = False
+                    closet_ids.clear()
+                    closet_docs.clear()
+                    closet_metas.clear()
+                    closet_embs.clear()
+                    offset = 0
+                    continue
+                raise
+            closet_ids.extend(batch["ids"])
+            closet_docs.extend(batch["documents"])
+            closet_metas.extend(batch["metadatas"])
+            embeddings = batch.get("embeddings") if closets_use_embeddings else None
+            if embeddings is None:
+                closet_embs.extend([None] * len(batch["ids"]))
+            else:
+                closet_embs.extend(list(embeddings))
+            offset += batch_size
+        print(f"  Extracted {len(closet_ids)} closets")
 
     # Backup and rebuild
     palace_path = os.path.normpath(palace_path)
@@ -333,20 +394,49 @@ def cmd_repair(args):
     print(f"  Backing up to {backup_path}...")
     shutil.copytree(palace_path, backup_path)
 
-    print("  Rebuilding collection...")
-    backend.delete_collection(palace_path, "mempalace_drawers")
-    new_col = backend.create_collection(palace_path, "mempalace_drawers")
+    print("  Rebuilding collections...")
+    client.delete_collection("mempalace_drawers")
+    new_col = client.create_collection(
+        "mempalace_drawers", metadata=get_hnsw_collection_metadata()
+    )
+    new_closets_col = None
+    if closets_col is not None:
+        client.delete_collection("mempalace_closets")
+        new_closets_col = client.create_collection(
+            "mempalace_closets", metadata=get_hnsw_collection_metadata()
+        )
 
     filed = 0
     for i in range(0, len(all_ids), batch_size):
         batch_ids = all_ids[i : i + batch_size]
         batch_docs = all_docs[i : i + batch_size]
         batch_metas = all_metas[i : i + batch_size]
-        new_col.add(documents=batch_docs, ids=batch_ids, metadatas=batch_metas)
+        batch_embs = all_embs[i : i + batch_size]
+        _safe_add_batches(new_col, batch_ids, batch_docs, batch_metas, batch_embs, "drawers")
         filed += len(batch_ids)
         print(f"  Re-filed {filed}/{len(all_ids)} drawers...")
 
+    closets_filed = 0
+    if new_closets_col is not None:
+        for i in range(0, len(closet_ids), batch_size):
+            batch_ids = closet_ids[i : i + batch_size]
+            batch_docs = closet_docs[i : i + batch_size]
+            batch_metas = closet_metas[i : i + batch_size]
+            batch_embs = closet_embs[i : i + batch_size]
+            _safe_add_batches(
+                new_closets_col,
+                batch_ids,
+                batch_docs,
+                batch_metas,
+                batch_embs,
+                "closets",
+            )
+            closets_filed += len(batch_ids)
+            print(f"  Re-filed {closets_filed}/{len(closet_ids)} closets...")
+
     print(f"\n  Repair complete. {filed} drawers rebuilt.")
+    if closets_col is not None:
+        print(f"  Closets rebuilt: {closets_filed}")
     print(f"  Backup saved at {backup_path}")
     print(f"\n{'=' * 55}\n")
 
@@ -388,7 +478,7 @@ def cmd_mcp(args):
 
 def cmd_compress(args):
     """Compress drawers in a wing using AAAK Dialect."""
-    from .backends.chroma import ChromaBackend
+    import chromadb
     from .dialect import Dialect
 
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
@@ -408,9 +498,9 @@ def cmd_compress(args):
         dialect = Dialect()
 
     # Connect to palace
-    backend = ChromaBackend()
     try:
-        col = backend.get_collection(palace_path, "mempalace_drawers")
+        client = chromadb.PersistentClient(path=palace_path)
+        col = client.get_collection("mempalace_drawers")
     except Exception:
         print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
@@ -485,7 +575,9 @@ def cmd_compress(args):
     # Store compressed versions (unless dry-run)
     if not args.dry_run:
         try:
-            comp_col = backend.get_or_create_collection(palace_path, "mempalace_compressed")
+            comp_col = client.get_or_create_collection(
+                "mempalace_compressed", metadata=get_hnsw_collection_metadata()
+            )
             for doc_id, compressed, meta, stats in compressed_entries:
                 comp_meta = dict(meta)
                 comp_meta["compression_ratio"] = round(stats["size_ratio"], 1)
@@ -540,16 +632,6 @@ def main():
         "--yes",
         action="store_true",
         help="Auto-accept all detected entities (non-interactive)",
-    )
-    p_init.add_argument(
-        "--lang",
-        default=None,
-        help=(
-            "Comma-separated language codes for entity detection "
-            "(e.g. 'en' or 'en,pt-br'). Defaults to value from config "
-            "(MEMPALACE_ENTITY_LANGUAGES env var or config.json), or 'en'. "
-            "When given, the value is also persisted to config.json."
-        ),
     )
 
     # mine
