@@ -38,6 +38,43 @@ from .version import __version__
 from .backends.chroma import get_hnsw_collection_metadata
 
 
+def _ensure_mempalace_files_gitignored(project_dir) -> bool:
+    """Ensure mempalace local files are ignored in git repositories.
+
+    Returns True when .gitignore is created or updated, otherwise False.
+    """
+    project_path = Path(project_dir).expanduser().resolve()
+    if not (project_path / ".git").is_dir():
+        return False
+
+    gitignore_path = project_path / ".gitignore"
+    required = ["mempalace.yaml", "entities.json"]
+
+    existing = ""
+    if gitignore_path.exists():
+        existing = gitignore_path.read_text(encoding="utf-8")
+
+    existing_lines = {line.strip() for line in existing.splitlines()}
+    missing = [entry for entry in required if entry not in existing_lines]
+    if not missing:
+        return False
+
+    to_append = []
+    if existing and not existing.endswith("\n"):
+        to_append.append("\n")
+
+    if "issue #185" not in existing.lower():
+        to_append.append("# MemPalace local files (issue #185)\n")
+
+    for entry in missing:
+        to_append.append(f"{entry}\n")
+
+    gitignore_path.parent.mkdir(parents=True, exist_ok=True)
+    with gitignore_path.open("a", encoding="utf-8") as f:
+        f.write("".join(to_append))
+    return True
+
+
 def cmd_init(args):
     import json
     from pathlib import Path
@@ -108,6 +145,8 @@ def cmd_init(args):
 
     # Pass 2: detect rooms from folder structure
     detect_rooms_local(project_dir=args.dir, yes=getattr(args, "yes", False))
+    if _ensure_mempalace_files_gitignored(args.dir):
+        print("  Updated .gitignore with MemPalace local files (issue #185).")
     MempalaceConfig().init()
 
 
