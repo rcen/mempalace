@@ -50,6 +50,7 @@ READABLE_EXTENSIONS = {
     ".csv",
     ".sql",
     ".toml",
+    ".log",
 }
 
 SKIP_FILENAMES = {
