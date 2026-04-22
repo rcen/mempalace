@@ -41,9 +41,9 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from .palace import get_collection
 
@@ -141,6 +141,280 @@ def parse_claude_jsonl(path: str) -> Iterator[dict]:
             }
 
 
+def _detect_jsonl_format(path: str) -> Optional[str]:
+    """Return the transcript format name for a JSONL file, if recognized."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if isinstance(record.get("kind"), int):
+                return "copilot"
+            if record.get("type") in ("user", "assistant"):
+                return "claude"
+    return None
+
+
+def _dedupe_adjacent(parts: list[str]) -> list[str]:
+    deduped: list[str] = []
+    last: Optional[str] = None
+    for part in parts:
+        text = part.strip()
+        if not text or text == last:
+            continue
+        deduped.append(text)
+        last = text
+    return deduped
+
+
+def _normalize_copilot_timestamp(value: Any) -> Optional[str]:
+    """Convert Copilot timestamps to ISO-8601 strings."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, (int, float)):
+        # Copilot stores timestamps in epoch milliseconds.
+        scale = 1000.0 if value > 10_000_000_000 else 1.0
+        dt = datetime.fromtimestamp(value / scale, tz=timezone.utc)
+        return dt.isoformat().replace("+00:00", "Z")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return dt.isoformat()
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return None
+
+
+def _copilot_message_text(message: Any) -> str:
+    if not isinstance(message, dict):
+        return ""
+    text = message.get("text")
+    if isinstance(text, str):
+        return text
+    parts = message.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    texts = [part.get("text", "") for part in parts if isinstance(part, dict)]
+    return "".join(text for text in texts if isinstance(text, str))
+
+
+def _copilot_tool_status_text(item: dict[str, Any]) -> Optional[str]:
+    for key in ("pastTenseMessage", "invocationMessage"):
+        candidate = item.get(key)
+        if isinstance(candidate, dict):
+            candidate = candidate.get("value")
+        if not isinstance(candidate, str):
+            continue
+        text = candidate.strip()
+        if not text:
+            continue
+        if text == "Run in Terminal":
+            continue
+        if text.startswith("$(info) Enable [shell integration]"):
+            continue
+        return text
+    return None
+
+
+def _flatten_copilot_response(response: Any) -> str:
+    """Keep visible Copilot assistant text while dropping state noise."""
+    if not isinstance(response, list):
+        return ""
+
+    parts: list[str] = []
+    for item in response:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind not in (None, "value"):
+            continue
+        text = item.get("value")
+        if isinstance(text, str) and text.strip():
+            parts.append(text)
+
+    if not parts:
+        for item in response:
+            if not isinstance(item, dict) or item.get("kind") != "toolInvocationSerialized":
+                continue
+            text = _copilot_tool_status_text(item)
+            if text:
+                parts.append(text)
+
+    return "\n\n".join(_dedupe_adjacent(parts))
+
+
+def _ensure_copilot_list_size(items: list[Any], index: int) -> None:
+    while len(items) <= index:
+        items.append(None)
+
+
+def _copilot_set_path(root: Any, path: list[Any], value: Any) -> None:
+    current = root
+    for offset, key in enumerate(path[:-1]):
+        next_key = path[offset + 1]
+        if isinstance(key, int):
+            if not isinstance(current, list):
+                raise TypeError(f"Expected list at path component {path[: offset + 1]!r}")
+            _ensure_copilot_list_size(current, key)
+            if current[key] is None:
+                current[key] = [] if isinstance(next_key, int) else {}
+            current = current[key]
+            continue
+
+        if not isinstance(current, dict):
+            raise TypeError(f"Expected dict at path component {path[: offset + 1]!r}")
+        if key not in current or current[key] is None:
+            current[key] = [] if isinstance(next_key, int) else {}
+        current = current[key]
+
+    last_key = path[-1]
+    if isinstance(last_key, int):
+        if not isinstance(current, list):
+            raise TypeError(f"Expected list for final path component {path!r}")
+        _ensure_copilot_list_size(current, last_key)
+        current[last_key] = value
+        return
+
+    if not isinstance(current, dict):
+        raise TypeError(f"Expected dict for final path component {path!r}")
+    current[last_key] = value
+
+
+def _copilot_get_path(root: Any, path: list[Any], create: bool = False) -> Any:
+    current = root
+    for offset, key in enumerate(path):
+        next_key = path[offset + 1] if offset + 1 < len(path) else None
+        if isinstance(key, int):
+            if not isinstance(current, list):
+                return None
+            _ensure_copilot_list_size(current, key)
+            if current[key] is None:
+                if not create:
+                    return None
+                current[key] = [] if isinstance(next_key, int) else {}
+            current = current[key]
+            continue
+
+        if not isinstance(current, dict):
+            return None
+        if key not in current or current[key] is None:
+            if not create:
+                return None
+            current[key] = [] if isinstance(next_key, int) else {}
+        current = current[key]
+    return current
+
+
+def _replay_copilot_state(path: str) -> Optional[dict[str, Any]]:
+    state: Optional[dict[str, Any]] = None
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+
+            kind = record.get("kind")
+            if kind == 0:
+                value = record.get("v")
+                state = value if isinstance(value, dict) else None
+                continue
+            if state is None:
+                continue
+
+            path_keys = record.get("k")
+            if not isinstance(path_keys, list) or not path_keys:
+                continue
+
+            try:
+                if kind == 1:
+                    _copilot_set_path(state, path_keys, record.get("v"))
+                    continue
+                if kind == 2:
+                    values = record.get("v")
+                    if not isinstance(values, list):
+                        continue
+                    target = _copilot_get_path(state, path_keys, create=True)
+                    if not isinstance(target, list):
+                        continue
+                    insert_at = record.get("i")
+                    if isinstance(insert_at, int):
+                        target[insert_at:insert_at] = values
+                    else:
+                        target.extend(values)
+            except (TypeError, ValueError, KeyError):
+                continue
+    return state
+
+
+def parse_copilot_jsonl(path: str) -> Iterator[dict]:
+    """Yield user/assistant records from a GitHub Copilot JSONL session log."""
+    state = _replay_copilot_state(path)
+    if not isinstance(state, dict):
+        return
+
+    session_id = state.get("sessionId")
+    requests = state.get("requests")
+    if not isinstance(session_id, str) or not isinstance(requests, list):
+        return
+
+    for request in requests:
+        if not isinstance(request, dict):
+            continue
+        request_id = request.get("requestId")
+        if not isinstance(request_id, str) or not request_id:
+            continue
+
+        user_text = _copilot_message_text(request.get("message"))
+        user_timestamp = _normalize_copilot_timestamp(request.get("timestamp"))
+        if user_text.strip() and user_timestamp:
+            yield {
+                "session_id": session_id,
+                "uuid": f"{request_id}:user",
+                "timestamp": user_timestamp,
+                "role": "user",
+                "content": user_text,
+            }
+
+        assistant_text = _flatten_copilot_response(request.get("response"))
+        model_state = request.get("modelState")
+        completed_at = model_state.get("completedAt") if isinstance(model_state, dict) else None
+        assistant_timestamp = _normalize_copilot_timestamp(completed_at) or user_timestamp
+        if assistant_text and assistant_timestamp:
+            yield {
+                "session_id": session_id,
+                "uuid": f"{request_id}:assistant",
+                "timestamp": assistant_timestamp,
+                "role": "assistant",
+                "content": assistant_text,
+            }
+
+
+def parse_jsonl(path: str) -> Iterator[dict]:
+    """Yield normalized transcript records from the supported JSONL formats."""
+    fmt = _detect_jsonl_format(path)
+    if fmt == "copilot":
+        yield from parse_copilot_jsonl(path)
+        return
+    yield from parse_claude_jsonl(path)
+
+
 # ── Cursor resolution ────────────────────────────────────────────────
 
 
@@ -215,6 +489,7 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
     * ``drawers_upserted`` — total writes = added + already_present.
     """
     collection = get_collection(palace_path, create=True)
+    transcript_format = _detect_jsonl_format(jsonl_path) or "claude"
     cursors: dict = {}
 
     drawers_added = 0
@@ -259,7 +534,12 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
         batch_docs.clear()
         batch_metas.clear()
 
-    for rec in parse_claude_jsonl(jsonl_path):
+    if transcript_format == "copilot":
+        records = parse_copilot_jsonl(jsonl_path)
+    else:
+        records = parse_claude_jsonl(jsonl_path)
+
+    for rec in records:
         sid = rec["session_id"]
         if sid not in cursors:
             cursors[sid] = get_palace_cursor(collection, sid)
@@ -279,6 +559,7 @@ def sweep(jsonl_path: str, palace_path: str, source_label: Optional[str] = None)
             "source_file": source_label or jsonl_path,
             "filed_at": datetime.now().isoformat(),
             "ingest_mode": "sweep",
+            "transcript_format": transcript_format,
         }
 
         batch_ids.append(drawer_id)

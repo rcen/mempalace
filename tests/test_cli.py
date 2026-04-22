@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from mempalace.cli import (
+    _default_copilot_imports_dir,
     cmd_compress,
     cmd_hook,
     cmd_init,
@@ -17,6 +18,7 @@ from mempalace.cli import (
     cmd_search,
     cmd_split,
     cmd_status,
+    cmd_sweep_copilot,
     cmd_wakeup,
     main,
 )
@@ -28,23 +30,39 @@ from mempalace.cli import (
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_status_default_palace(mock_config_cls):
     mock_config_cls.return_value.palace_path = "/fake/palace"
-    args = argparse.Namespace(palace=None)
+    args = argparse.Namespace(palace=None, timeline=False, by="day", wing=None)
     mock_miner = MagicMock()
     with patch.dict("sys.modules", {"mempalace.miner": mock_miner}):
         cmd_status(args)
-        mock_miner.status.assert_called_once_with(palace_path="/fake/palace")
+        mock_miner.status.assert_called_once_with(
+            palace_path="/fake/palace", timeline=False, by="day", wing=None
+        )
 
 
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_status_custom_palace(mock_config_cls):
-    args = argparse.Namespace(palace="~/my_palace")
+    args = argparse.Namespace(palace="~/my_palace", timeline=False, by="day", wing=None)
     mock_miner = MagicMock()
     with patch.dict("sys.modules", {"mempalace.miner": mock_miner}):
         cmd_status(args)
         import os
 
         expected = os.path.expanduser("~/my_palace")
-        mock_miner.status.assert_called_once_with(palace_path=expected)
+        mock_miner.status.assert_called_once_with(
+            palace_path=expected, timeline=False, by="day", wing=None
+        )
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_status_timeline_args(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    args = argparse.Namespace(palace=None, timeline=True, by="week", wing="alpha")
+    mock_miner = MagicMock()
+    with patch.dict("sys.modules", {"mempalace.miner": mock_miner}):
+        cmd_status(args)
+        mock_miner.status.assert_called_once_with(
+            palace_path="/fake/palace", timeline=True, by="week", wing="alpha"
+        )
 
 
 # ── cmd_search ─────────────────────────────────────────────────────────
@@ -54,7 +72,12 @@ def test_cmd_status_custom_palace(mock_config_cls):
 def test_cmd_search_calls_search(mock_config_cls):
     mock_config_cls.return_value.palace_path = "/fake/palace"
     args = argparse.Namespace(
-        palace=None, query="test query", wing="mywing", room="myroom", results=3
+        palace=None,
+        query="test query",
+        wing="mywing",
+        room="myroom",
+        results=3,
+        copilot=False,
     )
     with patch("mempalace.searcher.search") as mock_search:
         cmd_search(args)
@@ -64,19 +87,40 @@ def test_cmd_search_calls_search(mock_config_cls):
             wing="mywing",
             room="myroom",
             n_results=3,
+            copilot_only=False,
         )
 
 
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_search_error_exits(mock_config_cls):
     mock_config_cls.return_value.palace_path = "/fake/palace"
-    args = argparse.Namespace(palace=None, query="q", wing=None, room=None, results=5)
+    args = argparse.Namespace(
+        palace=None, query="q", wing=None, room=None, results=5, copilot=False
+    )
     from mempalace.searcher import SearchError
 
     with patch("mempalace.searcher.search", side_effect=SearchError("fail")):
         with pytest.raises(SystemExit) as exc_info:
             cmd_search(args)
         assert exc_info.value.code == 1
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_search_passes_copilot_filter(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    args = argparse.Namespace(
+        palace=None, query="test query", wing=None, room=None, results=2, copilot=True
+    )
+    with patch("mempalace.searcher.search") as mock_search:
+        cmd_search(args)
+        mock_search.assert_called_once_with(
+            query="test query",
+            palace_path="/fake/palace",
+            wing=None,
+            room=None,
+            n_results=2,
+            copilot_only=True,
+        )
 
 
 # ── cmd_instructions ───────────────────────────────────────────────────
@@ -263,6 +307,40 @@ def test_cmd_split_all_options():
     assert sys.argv[0] != "mempalace split"
 
 
+# ── cmd_sweep_copilot ──────────────────────────────────────────────────
+
+
+def test_default_copilot_imports_dir_uses_palace_parent():
+    palace_path = str(Path("/tmp/mempalace") / "palace")
+    imports_dir = _default_copilot_imports_dir(palace_path)
+    assert imports_dir.endswith(str(Path("imports") / "copilot_chats"))
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_sweep_copilot_uses_default_imports_dir(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/root/palace"
+    args = argparse.Namespace(palace=None, imports_dir=None)
+
+    with patch("mempalace.cli.cmd_sweep") as mock_cmd_sweep:
+        cmd_sweep_copilot(args)
+
+    passed_args = mock_cmd_sweep.call_args.args[0]
+    assert passed_args.palace == "/fake/root/palace"
+    assert passed_args.target == _default_copilot_imports_dir("/fake/root/palace")
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_sweep_copilot_respects_override(mock_config_cls):
+    mock_config_cls.return_value.palace_path = "/fake/root/palace"
+    args = argparse.Namespace(palace=None, imports_dir="~/copilot")
+
+    with patch("mempalace.cli.cmd_sweep") as mock_cmd_sweep:
+        cmd_sweep_copilot(args)
+
+    passed_args = mock_cmd_sweep.call_args.args[0]
+    assert passed_args.target == "~/copilot"
+
+
 # ── main() argparse dispatch ──────────────────────────────────────────
 
 
@@ -322,6 +400,15 @@ def test_main_split_dispatches():
     with (
         patch("sys.argv", ["mempalace", "split", "/chats"]),
         patch("mempalace.cli.cmd_split") as mock_cmd,
+    ):
+        main()
+        mock_cmd.assert_called_once()
+
+
+def test_main_sweep_copilot_dispatches():
+    with (
+        patch("sys.argv", ["mempalace", "sweep-copilot"]),
+        patch("mempalace.cli.cmd_sweep_copilot") as mock_cmd,
     ):
         main()
         mock_cmd.assert_called_once()

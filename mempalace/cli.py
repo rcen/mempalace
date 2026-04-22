@@ -225,6 +225,21 @@ def cmd_sweep(args):
         sys.exit(1)
 
 
+def _default_copilot_imports_dir(palace_path: str) -> str:
+    """Return the default GitHub Copilot imports directory for a palace."""
+    palace_root = Path(os.path.expanduser(palace_path)).resolve().parent
+    return str(palace_root / "imports" / "copilot_chats")
+
+
+def cmd_sweep_copilot(args):
+    """Sweep GitHub Copilot chat exports from the standard imports location."""
+    palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    imports_dir = getattr(args, "imports_dir", None)
+    args.target = imports_dir or _default_copilot_imports_dir(palace_path)
+    args.palace = palace_path
+    cmd_sweep(args)
+
+
 def cmd_search(args):
     from .searcher import search, SearchError
 
@@ -236,6 +251,7 @@ def cmd_search(args):
             wing=args.wing,
             room=args.room,
             n_results=args.results,
+            copilot_only=getattr(args, "copilot", False),
         )
     except SearchError:
         sys.exit(1)
@@ -294,7 +310,12 @@ def cmd_status(args):
     from .miner import status
 
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
-    status(palace_path=palace_path)
+    status(
+        palace_path=palace_path,
+        timeline=getattr(args, "timeline", False),
+        by=getattr(args, "by", "day"),
+        wing=getattr(args, "wing", None),
+    )
 
 
 def cmd_repair(args):
@@ -811,12 +832,26 @@ def main():
         "target",
         help="A .jsonl transcript file, or a directory to scan recursively",
     )
+    p_sweep_copilot = sub.add_parser(
+        "sweep-copilot",
+        help="Sweep GitHub Copilot chat exports from the default imports directory",
+    )
+    p_sweep_copilot.add_argument(
+        "--imports-dir",
+        default=None,
+        help="Override the GitHub Copilot imports directory (default: <palace_root>/imports/copilot_chats)",
+    )
 
     # search
     p_search = sub.add_parser("search", help="Find anything, exact words")
     p_search.add_argument("query", help="What to search for")
     p_search.add_argument("--wing", default=None, help="Limit to one project")
     p_search.add_argument("--room", default=None, help="Limit to one room")
+    p_search.add_argument(
+        "--copilot",
+        action="store_true",
+        help="Limit results to swept GitHub Copilot conversations",
+    )
     p_search.add_argument("--results", type=int, default=5, help="Number of results")
 
     # compress
@@ -914,7 +949,22 @@ def main():
         "--yes", action="store_true", help="Skip confirmation for destructive changes"
     )
 
-    sub.add_parser("status", help="Show what's been filed")
+    p_status = sub.add_parser("status", help="Show what's been filed")
+    p_status.add_argument(
+        "--timeline",
+        action="store_true",
+        help="Show drawer growth over time using filed_at timestamps",
+    )
+    p_status.add_argument(
+        "--by",
+        choices=["day", "week", "month"],
+        default="day",
+        help="Bucket size for --timeline output (default: day)",
+    )
+    p_status.add_argument(
+        "--wing",
+        help="Filter status output to a single wing",
+    )
 
     args = parser.parse_args()
 
@@ -945,6 +995,7 @@ def main():
         "split": cmd_split,
         "search": cmd_search,
         "sweep": cmd_sweep,
+        "sweep-copilot": cmd_sweep_copilot,
         "mcp": cmd_mcp,
         "compress": cmd_compress,
         "wake-up": cmd_wakeup,

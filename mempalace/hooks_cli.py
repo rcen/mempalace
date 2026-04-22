@@ -11,10 +11,14 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
+from .config import MempalaceConfig
+
 SAVE_INTERVAL = 15
+COPILOT_SWEEP_INTERVAL_SECONDS = 15 * 60
 STATE_DIR = Path.home() / ".mempalace" / "hook_state"
 
 
@@ -210,6 +214,8 @@ def _get_mine_dir(transcript_path: str = "") -> str:
 
 
 _MINE_PID_FILE = STATE_DIR / "mine.pid"
+_COPILOT_SWEEP_PID_FILE = STATE_DIR / "copilot_sweep.pid"
+_COPILOT_SWEEP_LAST_RUN_FILE = STATE_DIR / "copilot_sweep.last_run"
 
 
 def _pid_alive(pid: int) -> bool:
@@ -254,6 +260,15 @@ def _mine_already_running() -> bool:
     return _pid_alive(pid)
 
 
+def _copilot_sweep_already_running() -> bool:
+    """Return True if a background Copilot sweep subprocess is still alive."""
+    try:
+        pid = int(_COPILOT_SWEEP_PID_FILE.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return _pid_alive(pid)
+
+
 def _spawn_mine(cmd: list) -> None:
     """Spawn a mine subprocess, write its PID to the lock file, log to hook.log."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -263,9 +278,62 @@ def _spawn_mine(cmd: list) -> None:
     _MINE_PID_FILE.write_text(str(proc.pid))
 
 
+def _spawn_copilot_sweep(cmd: list) -> None:
+    """Spawn a sweep-copilot subprocess, write its PID, and log to hook.log."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = STATE_DIR / "hook.log"
+    with open(log_path, "a") as log_f:
+        proc = subprocess.Popen(cmd, stdout=log_f, stderr=log_f)
+    _COPILOT_SWEEP_PID_FILE.write_text(str(proc.pid))
+    _COPILOT_SWEEP_LAST_RUN_FILE.write_text(str(time.time()), encoding="utf-8")
+
+
+def _default_copilot_imports_dir() -> Path:
+    """Return the standard Copilot imports directory for the active palace."""
+    palace_root = Path(MempalaceConfig().palace_path).expanduser().resolve().parent
+    return palace_root / "imports" / "copilot_chats"
+
+
+def _copilot_sweep_is_due(now: float | None = None) -> bool:
+    """Return True when the Copilot auto-sweep throttle window has elapsed."""
+    if now is None:
+        now = time.time()
+    try:
+        last_run = float(_COPILOT_SWEEP_LAST_RUN_FILE.read_text().strip())
+    except (OSError, ValueError):
+        return True
+    return (now - last_run) >= COPILOT_SWEEP_INTERVAL_SECONDS
+
+
+def _maybe_auto_copilot_sweep() -> None:
+    """Spawn a background sweep-copilot when imports exist and the throttle allows it."""
+    imports_dir = _default_copilot_imports_dir()
+    if not imports_dir.is_dir():
+        return
+    if _copilot_sweep_already_running():
+        _log("Skipping auto Copilot sweep: sweep already running")
+        return
+    if not _copilot_sweep_is_due():
+        return
+    try:
+        _spawn_copilot_sweep(
+            [
+                sys.executable,
+                "-m",
+                "mempalace",
+                "--palace",
+                MempalaceConfig().palace_path,
+                "sweep-copilot",
+            ]
+        )
+    except OSError:
+        pass
+
+
 def _maybe_auto_ingest(transcript_path: str = ""):
     """Run mempalace mine in background if a mine directory is available."""
     mine_dir = _get_mine_dir(transcript_path)
+    _maybe_auto_copilot_sweep()
     if not mine_dir:
         return
     if _mine_already_running():
@@ -638,6 +706,8 @@ def hook_session_start(data: dict, harness: str):
 
     # Initialize session state directory
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    _maybe_auto_copilot_sweep()
 
     # Pass through — no blocking on session start
     _output({})

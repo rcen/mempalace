@@ -9,11 +9,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from mempalace.hooks_cli import (
+    COPILOT_SWEEP_INTERVAL_SECONDS,
     SAVE_INTERVAL,
     _count_human_messages,
     _extract_recent_messages,
+    _copilot_sweep_is_due,
     _get_mine_dir,
     _log,
+    _maybe_auto_copilot_sweep,
     _maybe_auto_ingest,
     _mempalace_python,
     _mine_already_running,
@@ -290,6 +293,17 @@ def test_session_start_passes_through(tmp_path):
     assert result == {}
 
 
+def test_session_start_triggers_copilot_sweep_check(tmp_path):
+    with patch("mempalace.hooks_cli._maybe_auto_copilot_sweep") as mock_sweep:
+        result = _capture_hook_output(
+            hook_session_start,
+            {"session_id": "test"},
+            state_dir=tmp_path,
+        )
+    assert result == {}
+    mock_sweep.assert_called_once_with()
+
+
 # --- hook_precompact ---
 
 
@@ -478,6 +492,74 @@ def test_maybe_auto_ingest_skips_when_mine_running(tmp_path):
                 with patch("mempalace.hooks_cli.subprocess.Popen") as mock_popen:
                     _maybe_auto_ingest()
                     mock_popen.assert_not_called()
+
+
+def test_maybe_auto_ingest_checks_copilot_sweep_before_mine(tmp_path):
+    mempal_dir = tmp_path / "project"
+    mempal_dir.mkdir()
+    with patch.dict("os.environ", {"MEMPAL_DIR": str(mempal_dir)}):
+        with patch("mempalace.hooks_cli._maybe_auto_copilot_sweep") as mock_sweep:
+            with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
+                with patch("mempalace.hooks_cli._MINE_PID_FILE", tmp_path / "mine.pid"):
+                    with patch("mempalace.hooks_cli.subprocess.Popen") as mock_popen:
+                        _maybe_auto_ingest()
+    mock_sweep.assert_called_once_with()
+    mock_popen.assert_called_once()
+
+
+def test_copilot_sweep_is_due_without_state(tmp_path):
+    with patch("mempalace.hooks_cli._COPILOT_SWEEP_LAST_RUN_FILE", tmp_path / "missing.last_run"):
+        assert _copilot_sweep_is_due(now=1000.0) is True
+
+
+def test_copilot_sweep_is_not_due_when_recent(tmp_path):
+    last_run_file = tmp_path / "copilot_sweep.last_run"
+    last_run_file.write_text("1000.0", encoding="utf-8")
+    with patch("mempalace.hooks_cli._COPILOT_SWEEP_LAST_RUN_FILE", last_run_file):
+        assert _copilot_sweep_is_due(now=1000.0 + COPILOT_SWEEP_INTERVAL_SECONDS - 1) is False
+
+
+def test_maybe_auto_copilot_sweep_spawns_when_due(tmp_path):
+    palace_root = tmp_path / ".mempalace"
+    imports_dir = palace_root / "imports" / "copilot_chats"
+    imports_dir.mkdir(parents=True)
+    pid_file = tmp_path / "copilot_sweep.pid"
+    last_run_file = tmp_path / "copilot_sweep.last_run"
+
+    with (
+        patch("mempalace.hooks_cli.STATE_DIR", tmp_path),
+        patch("mempalace.hooks_cli._COPILOT_SWEEP_PID_FILE", pid_file),
+        patch("mempalace.hooks_cli._COPILOT_SWEEP_LAST_RUN_FILE", last_run_file),
+        patch("mempalace.hooks_cli.MempalaceConfig") as mock_config_cls,
+        patch("mempalace.hooks_cli.subprocess.Popen") as mock_popen,
+    ):
+        mock_config_cls.return_value.palace_path = str(palace_root / "palace")
+        mock_popen.return_value.pid = 4242
+        _maybe_auto_copilot_sweep()
+
+    cmd = mock_popen.call_args.args[0]
+    assert "sweep-copilot" in cmd
+    assert last_run_file.exists()
+    assert pid_file.read_text() == "4242"
+
+
+def test_maybe_auto_copilot_sweep_skips_when_recent(tmp_path):
+    palace_root = tmp_path / ".mempalace"
+    imports_dir = palace_root / "imports" / "copilot_chats"
+    imports_dir.mkdir(parents=True)
+    last_run_file = tmp_path / "copilot_sweep.last_run"
+    last_run_file.write_text("1000.0", encoding="utf-8")
+
+    with (
+        patch("mempalace.hooks_cli._COPILOT_SWEEP_LAST_RUN_FILE", last_run_file),
+        patch("mempalace.hooks_cli.MempalaceConfig") as mock_config_cls,
+        patch("mempalace.hooks_cli.subprocess.Popen") as mock_popen,
+        patch("mempalace.hooks_cli.time.time", return_value=1000.0 + COPILOT_SWEEP_INTERVAL_SECONDS - 1),
+    ):
+        mock_config_cls.return_value.palace_path = str(palace_root / "palace")
+        _maybe_auto_copilot_sweep()
+
+    mock_popen.assert_not_called()
 
 
 # --- _mine_already_running ---

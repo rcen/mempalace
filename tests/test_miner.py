@@ -365,6 +365,61 @@ def test_status_handles_none_metadata_without_crash(tmp_path, capsys):
     assert "WING: proj" in out
 
 
+def test_status_timeline_groups_drawers_by_day(tmp_path, capsys):
+    from unittest.mock import patch
+
+    class FakeCol:
+        def count(self):
+            return 4
+
+        def get(self, *args, **kwargs):
+            return {
+                "metadatas": [
+                    {"wing": "proj", "room": "r1", "filed_at": "2026-04-19T10:00:00"},
+                    {"wing": "proj", "room": "r2", "filed_at": "2026-04-19T11:00:00"},
+                    {"wing": "proj", "room": "r1", "filed_at": "2026-04-20T09:00:00"},
+                    {"wing": "other", "room": "r3", "filed_at": "2026-04-20T12:00:00"},
+                ]
+            }
+
+    with patch("mempalace.miner.get_collection", return_value=FakeCol()):
+        status(str(tmp_path), timeline=True, by="day")
+
+    out = capsys.readouterr().out
+    assert "MemPalace Status Timeline" in out
+    assert "2026-04-19" in out
+    assert "2026-04-20" in out
+    assert "2" in out
+    assert "4" in out
+
+
+def test_status_timeline_wing_filter_and_missing_timestamps(tmp_path, capsys):
+    from unittest.mock import patch
+
+    class FakeCol:
+        def count(self):
+            return 4
+
+        def get(self, *args, **kwargs):
+            return {
+                "metadatas": [
+                    {"wing": "proj", "room": "r1", "filed_at": "2026-04-19T10:00:00"},
+                    {"wing": "proj", "room": "r2"},
+                    {"wing": "other", "room": "r3", "filed_at": "2026-04-20T12:00:00"},
+                    None,
+                ]
+            }
+
+    with patch("mempalace.miner.get_collection", return_value=FakeCol()):
+        status(str(tmp_path), timeline=True, by="day", wing="proj")
+
+    out = capsys.readouterr().out
+    assert "Wing filter: proj" in out
+    assert "2026-04-19" in out
+    assert "2026-04-20" not in out
+    assert "Untimestamped drawers skipped: 1" in out
+
+
 # ── normalize_version schema gate ───────────────────────────────────────
 #
 # When the normalization pipeline changes shape (e.g., strip_noise lands),

@@ -951,7 +951,67 @@ def mine(
 # =============================================================================
 
 
-def status(palace_path: str):
+def _status_bucket_key(stamp: str, by: str):
+    try:
+        dt = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
+
+    if by == "week":
+        iso_year, iso_week, _ = dt.isocalendar()
+        return f"{iso_year}-W{iso_week:02d}"
+    if by == "month":
+        return dt.strftime("%Y-%m")
+    return dt.strftime("%Y-%m-%d")
+
+
+def _filter_status_metas(metas, wing=None):
+    filtered = []
+    for meta in metas:
+        meta = meta or {}
+        if wing and meta.get("wing") != wing:
+            continue
+        filtered.append(meta)
+    return filtered
+
+
+def _print_status_timeline(metas, by: str, wing=None):
+    buckets = defaultdict(int)
+    missing_timestamps = 0
+
+    for meta in metas:
+        bucket = _status_bucket_key(meta.get("filed_at"), by)
+        if bucket is None:
+            missing_timestamps += 1
+            continue
+        buckets[bucket] += 1
+
+    label = wing if wing else "all"
+    print(f"\n{'=' * 55}")
+    print(f"  MemPalace Status Timeline — {len(metas)} drawers")
+    print(f"{'=' * 55}")
+    print(f"  Wing filter: {label}")
+    print(f"  Bucket size: {by}")
+
+    if not buckets:
+        print("\n  No timestamped drawers found.")
+        if missing_timestamps:
+            print(f"  Untimestamped drawers skipped: {missing_timestamps}")
+        print(f"\n{'=' * 55}\n")
+        return
+
+    print("\n  Period              Added   Cumulative")
+    cumulative = 0
+    for bucket, added in sorted(buckets.items()):
+        cumulative += added
+        print(f"  {bucket:18} {added:5} {cumulative:12}")
+
+    if missing_timestamps:
+        print(f"\n  Untimestamped drawers skipped: {missing_timestamps}")
+    print(f"\n{'=' * 55}\n")
+
+
+def status(palace_path: str, timeline: bool = False, by: str = "day", wing: str = None):
     """Show what's been filed in the palace."""
     try:
         col = get_collection(palace_path, create=False)
@@ -963,7 +1023,7 @@ def status(palace_path: str):
     # Count by wing and room — paginate to avoid SQLite "too many SQL
     # variables" error on large palaces (see #802, #850).
     total = col.count()
-    wing_rooms: dict = defaultdict(lambda: defaultdict(int))
+    metas = []
     batch_size = 5000
     offset = 0
     while offset < total:
@@ -971,10 +1031,18 @@ def status(palace_path: str):
         batch = r["metadatas"]
         if not batch:
             break
-        for m in batch:
-            m = m or {}
-            wing_rooms[m.get("wing", "?")][m.get("room", "?")] += 1
+        metas.extend(batch)
         offset += len(batch)
+
+    metas = _filter_status_metas(metas, wing=wing)
+
+    if timeline:
+        _print_status_timeline(metas, by=by, wing=wing)
+        return
+
+    wing_rooms: dict = defaultdict(lambda: defaultdict(int))
+    for m in metas:
+        wing_rooms[m.get("wing", "?")][m.get("room", "?")] += 1
 
     print(f"\n{'=' * 55}")
     print(f"  MemPalace Status — {total} drawers")

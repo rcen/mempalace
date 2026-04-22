@@ -70,6 +70,71 @@ def mock_claude_jsonl(tmp_path):
     return path
 
 
+@pytest.fixture
+def mock_copilot_jsonl(tmp_path):
+    """GitHub Copilot stores session state deltas, not one-message-per-line JSONL."""
+    path = tmp_path / "copilot_session.jsonl"
+    lines = [
+        {
+            "kind": 0,
+            "v": {
+                "version": 3,
+                "sessionId": "cop-1",
+                "responderUsername": "GitHub Copilot",
+                "requests": [],
+            },
+        },
+        {
+            "kind": 2,
+            "k": ["requests"],
+            "v": [
+                {
+                    "requestId": "req-1",
+                    "responseId": "resp-1",
+                    "timestamp": 1713434400000,
+                    "modelState": {"value": 0},
+                    "message": {"text": "git commit the changes"},
+                    "response": [],
+                }
+            ],
+        },
+        {
+            "kind": 2,
+            "k": ["requests", 0, "response"],
+            "v": [{"value": "I'm checking the repo state first."}],
+            "i": 0,
+        },
+        {
+            "kind": 2,
+            "k": ["requests", 0, "response"],
+            "v": [
+                {"kind": "thinking", "value": "hidden reasoning"},
+                {
+                    "kind": "toolInvocationSerialized",
+                    "invocationMessage": {"value": "Running `git status`"},
+                },
+            ],
+            "i": 1,
+        },
+        {
+            "kind": 1,
+            "k": ["requests", 0, "modelState"],
+            "v": {"value": 1, "completedAt": 1713434460000},
+        },
+        {
+            "kind": 2,
+            "k": ["requests", 0, "response"],
+            "v": [
+                {"value": "Created commit abc123."},
+                {"value": "Created commit abc123."},
+            ],
+            "i": 3,
+        },
+    ]
+    path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    return path
+
+
 class TestSweeperParsing:
     def test_parse_yields_only_user_and_assistant(self, mock_claude_jsonl):
         from mempalace.sweeper import parse_claude_jsonl
@@ -140,6 +205,33 @@ class TestSweeperParsing:
             "tool_use input was truncated. The verbatim guarantee requires "
             f"the full payload to round-trip. Got len={len(content)}."
         )
+
+    def test_parse_copilot_replays_requests_to_messages(self, mock_copilot_jsonl):
+        from mempalace.sweeper import parse_copilot_jsonl
+
+        records = list(parse_copilot_jsonl(str(mock_copilot_jsonl)))
+
+        assert [record["role"] for record in records] == ["user", "assistant"]
+        assert records[0]["session_id"] == "cop-1"
+        assert records[0]["uuid"] == "req-1:user"
+        assert records[0]["timestamp"] == "2024-04-18T10:00:00Z"
+        assert records[0]["content"] == "git commit the changes"
+
+        assert records[1]["uuid"] == "req-1:assistant"
+        assert records[1]["timestamp"] == "2024-04-18T10:01:00Z"
+        assert records[1]["content"] == "I'm checking the repo state first.\n\nCreated commit abc123."
+
+    def test_sweep_stamps_copilot_transcript_format(self, mock_copilot_jsonl, tmp_path):
+        from mempalace.palace import get_collection
+        from mempalace.sweeper import sweep
+
+        palace_path = str(tmp_path / "palace")
+        result = sweep(str(mock_copilot_jsonl), palace_path)
+        assert result["drawers_added"] == 2
+
+        collection = get_collection(palace_path, create=False)
+        stored = collection.get(include=["metadatas"])
+        assert all(meta["transcript_format"] == "copilot" for meta in stored["metadatas"])
 
 
 class TestSweeperTandem:
@@ -290,6 +382,22 @@ class TestSweeperTandem:
             f"Expected 2 drawers already present (the partial ingest), "
             f"got {result['drawers_already_present']}."
         )
+
+    def test_sweep_auto_detects_and_ingests_copilot_jsonl(self, mock_copilot_jsonl, tmp_path):
+        from mempalace.sweeper import sweep
+
+        palace_path = str(tmp_path / "palace")
+        first = sweep(str(mock_copilot_jsonl), palace_path)
+        second = sweep(str(mock_copilot_jsonl), palace_path)
+
+        assert first["drawers_added"] == 2
+        assert first["drawers_already_present"] == 0
+        assert second["drawers_added"] == 0
+        # The cursor advances to the assistant completion timestamp, so the
+        # earlier user turn is skipped and only the assistant replay lands on
+        # the cursor boundary as "already present".
+        assert second["drawers_already_present"] == 1
+        assert second["drawers_skipped"] == 1
 
 
 class TestSweeperDrawerMetadata:

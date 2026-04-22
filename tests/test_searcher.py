@@ -9,13 +9,27 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from mempalace.searcher import SearchError, search, search_memories
+from mempalace.searcher import SearchError, build_where_filter, search, search_memories
 
 
 # ── search_memories (API) ──────────────────────────────────────────────
 
 
 class TestSearchMemories:
+    def test_build_where_filter_copilot_only(self):
+        assert build_where_filter(transcript_format="copilot") == {
+            "transcript_format": "copilot"
+        }
+
+    def test_build_where_filter_combines_copilot_with_room_and_wing(self):
+        assert build_where_filter("project", "backend", "copilot") == {
+            "$and": [
+                {"wing": "project"},
+                {"room": "backend"},
+                {"transcript_format": "copilot"},
+            ]
+        }
+
     def test_basic_search(self, palace_path, seeded_collection):
         result = search_memories("JWT authentication", palace_path)
         assert "results" in result
@@ -89,6 +103,34 @@ class TestSearchMemories:
         assert result["filters"]["wing"] == "project"
         assert result["filters"]["room"] == "backend"
 
+    def test_search_memories_copilot_filter_in_result(self, palace_path, seeded_collection):
+        result = search_memories("test", palace_path, copilot_only=True)
+        assert result["filters"]["copilot_only"] is True
+
+    def test_search_memories_passes_copilot_where_filter(self):
+        mock_drawers = MagicMock()
+        mock_drawers.query.return_value = {
+            "ids": [["drawer_1"]],
+            "documents": [["USER: git commit the changes"]],
+            "metadatas": [[{"wing": "unknown", "room": "unknown", "source_file": "chat.jsonl"}]],
+            "distances": [[0.1]],
+        }
+        mock_closets = MagicMock()
+        mock_closets.query.return_value = {
+            "ids": [[]],
+            "documents": [[]],
+            "metadatas": [[]],
+            "distances": [[]],
+        }
+
+        with (
+            patch("mempalace.searcher.get_collection", return_value=mock_drawers),
+            patch("mempalace.searcher.get_closets_collection", return_value=mock_closets),
+        ):
+            search_memories("git commit", "/fake/path", copilot_only=True)
+
+        assert mock_drawers.query.call_args.kwargs["where"] == {"transcript_format": "copilot"}
+
     def test_search_memories_handles_none_metadata(self):
         """API path: `None` entries in the drawer results' metadatas list must
         fall back to the sentinel strings (wing/room 'unknown', source '?')
@@ -139,6 +181,20 @@ class TestSearchCLI:
         search("database", palace_path, room="backend")
         captured = capsys.readouterr()
         assert "Room:" in captured.out
+
+    def test_search_with_copilot_filter_prints_banner(self, capsys):
+        mock_col = MagicMock()
+        mock_col.query.return_value = {
+            "documents": [["USER: git commit the changes"]],
+            "metadatas": [[{"source_file": "chat.jsonl", "wing": "copilot", "room": "session"}]],
+            "distances": [[0.1]],
+        }
+
+        with patch("mempalace.searcher.get_collection", return_value=mock_col):
+            search("database", "/fake/path", copilot_only=True)
+
+        captured = capsys.readouterr()
+        assert "Transcript: GitHub Copilot" in captured.out
 
     def test_search_with_wing_and_room(self, palace_path, seeded_collection, capsys):
         search("code", palace_path, wing="project", room="frontend")

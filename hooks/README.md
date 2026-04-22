@@ -77,7 +77,11 @@ The relevant commands are:
 ```bash
 mempalace mine <dir>               # Mine all files in a directory
 mempalace mine <dir> --mode convos # Mine conversation transcripts only
+mempalace sweep-copilot            # Sweep ~/.mempalace/imports/copilot_chats
+mempalace search "query" --copilot # Search only swept GitHub Copilot chats
 ```
+
+When the hooks are active, MemPalace also runs a throttled background `sweep-copilot` whenever the standard Copilot imports directory exists. That keeps GitHub Copilot chats ingesting automatically alongside the normal save-hook flow.
 
 The hooks resolve the repo root automatically from their own path, so they work regardless of where you install the repo.
 

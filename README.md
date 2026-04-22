@@ -56,9 +56,11 @@ mempalace init ~/projects/myapp
 # Mine content into the palace
 mempalace mine ~/projects/myapp                    # project files
 mempalace mine ~/.claude/projects/ --mode convos   # Claude Code sessions (scope with --wing per project)
+mempalace sweep-copilot                            # GitHub Copilot imports from ~/.mempalace/imports/copilot_chats
 
 # Search
 mempalace search "why did we switch to GraphQL"
+mempalace search "git commit the changes" --copilot
 
 # Load context for a new session
 mempalace wake-up
@@ -148,6 +150,7 @@ system prompt:
 
 Two Claude Code hooks save periodically and before context compression:
 [mempalaceofficial.com/guide/hooks](https://mempalaceofficial.com/guide/hooks.html).
+When hook automation is active, MemPalace also checks for GitHub Copilot imports and runs a throttled background `sweep-copilot` so Copilot chats keep landing without a manual command.
 
 ---
 
