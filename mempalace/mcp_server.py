@@ -30,6 +30,15 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+# Protect MCP stdout during import: transitive deps may print banners/warnings
+# before the JSON-RPC loop starts, which would corrupt the protocol stream.
+_REAL_STDOUT = sys.stdout
+try:
+    _REAL_STDOUT_FD = os.dup(sys.stdout.fileno())
+except (AttributeError, OSError, ValueError):
+    _REAL_STDOUT_FD = None
+sys.stdout = sys.stderr
+
 from .config import MempalaceConfig, sanitize_name, sanitize_content
 from .backends.chroma import get_hnsw_collection_metadata, warn_if_legacy_hnsw_metadata
 from .version import __version__
@@ -50,6 +59,13 @@ from .knowledge_graph import KnowledgeGraph
 
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
 logger = logging.getLogger("mempalace_mcp")
+
+
+def _restore_stdout():
+    """Restore real stdout before entering the JSON-RPC response loop."""
+    global _REAL_STDOUT
+    if sys.stdout is not _REAL_STDOUT:
+        sys.stdout = _REAL_STDOUT
 
 
 def _parse_args():
@@ -278,9 +294,21 @@ def _sanitize_optional_name(value: str = None, field_name: str = "name") -> str:
 
 
 def tool_status():
+    db_path = os.path.join(_config.palace_path, "chroma.sqlite3")
+    db_existed = os.path.isfile(db_path)
+
     col = _get_collection()
     if not col:
-        return _no_palace()
+        if not db_existed:
+            return _no_palace()
+        return {
+            "total_drawers": 0,
+            "wings": {},
+            "rooms": {},
+            "palace_path": _config.palace_path,
+            "protocol": PALACE_PROTOCOL,
+            "aaak_dialect": AAAK_SPEC,
+        }
     count = col.count()
     wings = {}
     rooms = {}
@@ -1680,6 +1708,7 @@ def handle_request(request):
 
 
 def main():
+    _restore_stdout()
     logger.info("MemPalace MCP Server starting...")
     while True:
         try:

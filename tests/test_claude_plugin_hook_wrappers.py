@@ -11,9 +11,23 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_HOOKS_DIR = REPO_ROOT / ".claude-plugin" / "hooks"
 BASH = shutil.which("bash")
 
+
+def _bash_is_usable() -> bool:
+    if BASH is None:
+        return False
+    try:
+        result = subprocess.run(
+            [BASH, "-lc", "true"],
+            capture_output=True,
+            timeout=10,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0
+
 pytestmark = pytest.mark.skipif(
-    BASH is None,
-    reason="bash required for Claude plugin hook wrapper tests",
+    os.name == "nt" or not _bash_is_usable(),
+    reason="POSIX bash required for Claude plugin hook wrapper tests",
 )
 
 SCRIPT_CASES = [

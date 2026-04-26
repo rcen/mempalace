@@ -7,7 +7,7 @@ import chromadb
 import yaml
 
 from mempalace.backends.chroma import get_hnsw_collection_metadata
-from mempalace.miner import mine, scan_project, status
+from mempalace.miner import load_config, mine, scan_project, status
 from mempalace.palace import NORMALIZE_VERSION, file_already_mined
 
 

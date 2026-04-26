@@ -47,6 +47,7 @@ def _detect_hall_cached(content: str) -> str:
 
 # File types that might contain conversations
 CONVO_EXTENSIONS = {
+    ".txt",
     ".md",
     ".json",
     ".jsonl",
